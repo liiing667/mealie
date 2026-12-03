@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from shutil import copytree, rmtree
@@ -30,6 +31,7 @@ from mealie.schema.recipe.recipe_ingredient import (
     IngredientUnitSave,
     RecipeIngredient,
 )
+from mealie.schema.recipe.recipe_notes import RecipeNote
 from mealie.schema.recipe.recipe_organizers import ToolSave
 from mealie.schema.recipe.recipe_settings import RecipeSettings
 from mealie.schema.recipe.recipe_step import RecipeStep
@@ -553,46 +555,107 @@ class RecipeService(RecipeServiceBase):
         """Duplicates a recipe and returns the new recipe."""
 
         old_recipe = self.get_one(old_slug_or_id)
-        new_recipe_data = old_recipe.model_dump(exclude={"id", "name", "slug", "image", "comments"}, round_trip=True)
-        draft = RecipeDraft.model_validate(new_recipe_data)
+        new_name = dup_data.name if dup_data.name else old_recipe.name
+        new_recipe_id = uuid4()
+
+        # Each copied ingredient gets its own frontend correlation id. Step/note links are
+        # loose UUID references (not foreign keys), so they must be remapped to the copied
+        # rows; otherwise the copy's steps keep pointing at the original recipe's ingredients.
+        ingredient_reference_map: dict[UUID, UUID] = {}
+        copied_ingredients: list[RecipeIngredient] = []
+        for ingredient in old_recipe.recipe_ingredient:
+            new_reference_id = uuid4()
+            ingredient_reference_map[ingredient.reference_id] = new_reference_id
+            copied_ingredients.append(ingredient.model_copy(update={"reference_id": new_reference_id}))
+
+        note_reference_map: dict[UUID, UUID] = {}
+        copied_notes: list[RecipeNote] = []
+        for note in old_recipe.notes:
+            new_reference_id = uuid4()
+            note_reference_map[note.reference_id] = new_reference_id
+            copied_notes.append(note.model_copy(update={"reference_id": new_reference_id}))
+
+        def remap_reference(reference_id: UUID | None, reference_map: Mapping[UUID, UUID]) -> UUID | None:
+            if reference_id is None:
+                return None
+            return reference_map.get(reference_id, reference_id)
 
         # Asset images in steps directly link to the original recipe, so we
-        # need to update them to references to the assets we copy below
-        def replace_recipe_step(step: RecipeStep) -> RecipeStep:
-            new_id = uuid4()
-            new_text = step.text.replace(str(old_recipe.id), str(draft.id))
-            new_step = step.model_copy(update={"id": new_id, "text": new_text})
-            return new_step
+        # need to update them to references to the assets we copy below.
+        def copy_recipe_step(step: RecipeStep) -> RecipeStep:
+            new_step_id = uuid4()
+            new_text = step.text.replace(str(old_recipe.id), str(new_recipe_id))
+            copied_ingredient_references = [
+                reference.model_copy(
+                    update={
+                        "reference_id": remap_reference(
+                            reference.reference_id, ingredient_reference_map
+                        )
+                    }
+                )
+                for reference in step.ingredient_references
+            ]
+            copied_note_references = [
+                reference.model_copy(
+                    update={"reference_id": remap_reference(reference.reference_id, note_reference_map)}
+                )
+                for reference in step.note_references
+            ]
+            return step.model_copy(
+                update={
+                    "id": new_step_id,
+                    "text": new_text,
+                    "ingredient_references": copied_ingredient_references,
+                    "note_references": copied_note_references,
+                }
+            )
 
-        # Copy ingredients to make them independent of the original
-        def copy_recipe_ingredient(ingredient: RecipeIngredient):
-            new_reference_id = uuid4()
-            new_ingredient = ingredient.model_copy(update={"reference_id": new_reference_id})
-            return new_ingredient
-
-        new_name = dup_data.name if dup_data.name else old_recipe.name
-        draft.id = uuid4()
+        new_recipe_data = old_recipe.model_dump(
+            exclude={
+                "id",
+                "name",
+                "slug",
+                "image",
+                "comments",
+                "recipe_ingredient",
+                "recipe_instructions",
+                "notes",
+            },
+            round_trip=True,
+        )
+        draft = RecipeDraft.model_validate(new_recipe_data)
+        draft.id = new_recipe_id
         draft.slug = create_recipe_slug(new_name)
         draft.image = cache.cache_key.new_key() if old_recipe.image else None
-        draft.recipe_instructions = list(map(replace_recipe_step, old_recipe.recipe_instructions))
-        draft.recipe_ingredient = list(map(copy_recipe_ingredient, old_recipe.recipe_ingredient))
+        draft.recipe_ingredient = copied_ingredients
+        draft.recipe_instructions = [copy_recipe_step(step) for step in old_recipe.recipe_instructions]
+        draft.notes = copied_notes
 
-        new_recipe = self.repos.recipes.create(
-            self._recipe_creation_factory(new_name, additional_attrs=draft.model_dump())
+        # Stage the file tree next to the recipe data root and rename it into place only after
+        # the copy id is reserved. Copying before the database write means a storage failure
+        # cannot leave a committed recipe, and a database failure removes the staged tree.
+        source_data_dir = RecipeDataService(old_recipe.id).dir_data
+        final_data_dir = self.directories.RECIPE_DATA_DIR / str(new_recipe_id)
+        staging_data_dir = self.directories.RECIPE_DATA_DIR / (
+            f".{new_recipe_id}.duplicate-staging-{uuid4().hex}"
         )
-
-        # Copy all assets (including images) to the new recipe directory
-        # This assures that replaced links in recipe steps continue to work when the old recipe is deleted
         try:
-            new_service = RecipeDataService(new_recipe.id)
-            old_service = RecipeDataService(old_recipe.id)
-            copytree(
-                old_service.dir_data,
-                new_service.dir_data,
-                dirs_exist_ok=True,
+            copytree(source_data_dir, staging_data_dir)
+            staging_data_dir.rename(final_data_dir)
+        except Exception:
+            rmtree(staging_data_dir, ignore_errors=True)
+            raise
+
+        try:
+            new_recipe = self.repos.recipes.create(
+                self._recipe_creation_factory(new_name, additional_attrs=draft.model_dump())
             )
-        except Exception as e:
-            self.logger.error(f"Failed to copy assets from {old_recipe.slug} to {new_recipe.slug}: {e}")
+        except Exception:
+            # The repository's create rolls back its own transaction; roll back the shared
+            # request session as well so no related rows remain in the identity/session state.
+            self.repos.session.rollback()
+            rmtree(final_data_dir, ignore_errors=True)
+            raise
 
         return new_recipe
 
