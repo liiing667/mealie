@@ -92,6 +92,7 @@
         "no-entry-found": "The requested resource was not found",
         "rate-limit-error": "The AI provider is rate limiting requests. Please wait a moment and try again",
         "integrity-error": "Database integrity error",
+        "food-referenced-by-shopping-list": "This food is still referenced by one or more shopping list items. Remove those items or merge the food into another food before deleting it.",
         "username-conflict-error": "This username is already taken",
         "email-conflict-error": "This email is already in use"
     },

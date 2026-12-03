@@ -4,7 +4,8 @@ from pydantic import UUID4
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import joinedload, with_expression
 
-from mealie.db.models.household.shopping_list import ShoppingListItem
+from mealie.core.exceptions import FoodInUseError
+from mealie.db.models.household.shopping_list import ShoppingList, ShoppingListItem
 from mealie.db.models.recipe.ingredient import (
     IngredientFoodModel,
     RecipeIngredientModel,
@@ -16,6 +17,58 @@ from .repository_generic import GroupRepositoryGeneric
 
 
 class RepositoryFood(GroupRepositoryGeneric[IngredientFoodOut, IngredientFoodModel]):
+    def _count_shopping_list_item_references(self, food_id: UUID4) -> int:
+        """
+        Counts shopping list items pointing at the food across every household in this
+        repository's group.
+
+        Foods are group-scoped while shopping lists are household-scoped, so the check must
+        join through the list to the group rather than filtering by the repository's
+        household (food repos are not household-scoped). `ShoppingListItem.food_id` is a
+        plain FK with no ORM relationship back to the food, which is why the count is
+        written explicitly here.
+        """
+
+        stmt = (
+            select(func.count(ShoppingListItem.id))
+            .join(ShoppingList, ShoppingListItem.shopping_list_id == ShoppingList.id)
+            .where(ShoppingListItem.food_id == food_id)
+        )
+        if self.group_id:
+            stmt = stmt.where(ShoppingList.group_id == self.group_id)
+
+        return int(self.session.scalar(stmt) or 0)
+
+    def delete(self, value, match_key: str | None = None) -> IngredientFoodOut:
+        """
+        Deletes a food only when no shopping list item references it.
+
+        The policy is explicit blocking rather than silently orphaning the reference:
+        SQLite does not enforce the foreign key by default, so the generic delete used to
+        remove the food while `shopping_list_items.food_id` kept pointing at it. The list
+        then serialized an item with no resolvable food name -- a blank row -- and the
+        database held a phantom reference that survived refreshes and exports. Refusing
+        the delete (surfaced as 409 by `HttpRepo`) leaves the food and every list item
+        untouched; the user can merge the food or remove/repoint the items first.
+
+        The count and the delete run on the repository's session/transaction, and the
+        generic delete rolls back and re-raises on any failure, so a failed deletion can
+        never remove the in-use association.
+        """
+
+        match_key = match_key or self.primary_key
+        food = self._query_one(value, match_key)
+
+        reference_count = self._count_shopping_list_item_references(food.id)
+        if reference_count:
+            raise FoodInUseError(
+                f"Food {food.id} is referenced by {reference_count} shopping list "
+                "item(s); remove those items or merge the food into another food before "
+                "deleting it."
+            )
+
+        return super().delete(value, match_key)
+
     def _query(self, override_schema=None, with_options=True):
         q = super()._query(override_schema=override_schema, with_options=with_options)
         count_sq = (

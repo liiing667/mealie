@@ -7,6 +7,7 @@ from fastapi import HTTPException, status
 from pydantic import UUID4, BaseModel
 
 from mealie.core.config import get_app_settings
+from mealie.core.exceptions import FoodInUseError
 from mealie.repos.repository_generic import RepositoryGeneric
 from mealie.routes._base.permissions import not_found
 from mealie.schema.response import ErrorResponse
@@ -85,6 +86,15 @@ class HttpRepo[C: BaseModel, R: BaseModel, U: BaseModel]:
         elif isinstance(ex, sqlalchemy.exc.IntegrityError):
             if is_unique_violation(ex):
                 msg = "This item already exists."
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=ErrorResponse.respond(message=msg, exception=str(ex)),
+            )
+        elif isinstance(ex, FoodInUseError):
+            # The repository enforces an explicit "block deletion while referenced"
+            # policy. 409 tells the client the resource state conflicts with the
+            # requested delete and that the references must be resolved first; the
+            # rollback above already left both the food and its references intact.
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 detail=ErrorResponse.respond(message=msg, exception=str(ex)),

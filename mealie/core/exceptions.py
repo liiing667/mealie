@@ -47,6 +47,19 @@ class MissingRequiredData(Exception):
     pass
 
 
+class FoodInUseError(Exception):
+    """
+    Raised when a food cannot be deleted because something still references it.
+
+    The deletion policy for foods referenced by shopping list items is explicit blocking:
+    the caller must remove or repoint (merge) the references first. Raising before any
+    mutation keeps the food, the referencing list items and the rest of the database in
+    their original state, and the route layer maps this to a 409 Conflict.
+    """
+
+    pass
+
+
 class NoEntryFound(Exception):
     """
     This exception is raised when a user tries to access a resource that does not exist.
@@ -97,6 +110,7 @@ def mealie_registered_exceptions(t: Translator) -> dict:
         NoEntryFound: t.t("exceptions.no-entry-found"),
         IntegrityError: t.t("exceptions.integrity-error"),
         RecursiveRecipe: t.t("exceptions.recursive-recipe-link"),
+        FoodInUseError: t.t("exceptions.food-referenced-by-shopping-list"),
     }
 
 

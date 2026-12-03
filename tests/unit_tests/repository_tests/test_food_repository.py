@@ -1,8 +1,13 @@
+import threading
 from uuid import UUID
 
+import pytest
 import sqlalchemy as sa
 
+from mealie.core.exceptions import FoodInUseError
+from mealie.db.db_setup import SessionLocal
 from mealie.db.models.recipe.ingredient import IngredientFoodSubstitutionModel
+from mealie.repos.all_repositories import get_repositories
 from mealie.schema.household.group_shopping_list import ShoppingListItemCreate, ShoppingListSave
 from mealie.schema.recipe.recipe import RecipeDraft, RecipeOut
 from mealie.schema.recipe.recipe_ingredient import (
@@ -368,3 +373,132 @@ def test_food_listing_query_count_does_not_grow_with_foods(unique_user: TestUser
     few = statements_to_list_all()
     add_foods(12)
     assert statements_to_list_all() == few
+
+
+def create_shopping_list_with_item(user: TestUser, food_id, *, note: str | None = None):
+    """Creates a shopping list owned by the user and one item pointing at ``food_id``."""
+    database = user.repos
+    shopping_list = database.group_shopping_lists.create(
+        ShoppingListSave(
+            name=random_string(10),
+            group_id=user.group_id,
+            user_id=user.user_id,
+        )
+    )
+    item = database.group_shopping_list_item.create(
+        ShoppingListItemCreate(
+            shopping_list_id=shopping_list.id,
+            note=note or random_string(10),
+            quantity=1,
+            food_id=food_id,
+        )
+    )
+    return shopping_list, item
+
+
+def test_food_delete_blocked_while_shopping_list_references_it(unique_user: TestUser):
+    """
+    The chosen policy is explicit blocking. A food still referenced by a shopping list
+    cannot be deleted, and the refusal is atomic: the food, its list link and every
+    other list item stay exactly as they were.
+    """
+    database = unique_user.repos
+    referenced_food = database.ingredient_foods.create(
+        IngredientFoodSave(name=random_string(10), group_id=unique_user.group_id)
+    )
+    other_food = database.ingredient_foods.create(
+        IngredientFoodSave(name=random_string(10), group_id=unique_user.group_id)
+    )
+    _, referenced_item = create_shopping_list_with_item(unique_user, referenced_food.id, note="keep me")
+    _, other_item = create_shopping_list_with_item(unique_user, other_food.id, note="untouched")
+
+    with pytest.raises(FoodInUseError):
+        database.ingredient_foods.delete(referenced_food.id)
+
+    # the blocked food and the referencing item are both still there and linked
+    assert database.ingredient_foods.get_one(referenced_food.id) is not None
+    stored_referenced_item = database.group_shopping_list_item.get_one(referenced_item.id)
+    assert stored_referenced_item is not None
+    assert stored_referenced_item.food_id == referenced_food.id
+    assert stored_referenced_item.note == "keep me"
+
+    # the other list's item and food are unaffected
+    stored_other_item = database.group_shopping_list_item.get_one(other_item.id)
+    assert stored_other_item is not None
+    assert stored_other_item.food_id == other_food.id
+
+    # once the references are removed, both foods delete successfully -- the guard is the
+    # only thing standing between the food and deletion, and it clears with the references
+    database.group_shopping_list_item.delete(other_item.id)
+    database.ingredient_foods.delete(other_food.id)
+    assert database.ingredient_foods.get_one(other_food.id) is None
+
+    database.group_shopping_list_item.delete(referenced_item.id)
+    database.ingredient_foods.delete(referenced_food.id)
+    assert database.ingredient_foods.get_one(referenced_food.id) is None
+
+
+def test_food_delete_block_counts_references_across_households(unique_user: TestUser):
+    """
+    Foods belong to a group while lists belong to households, so the guard counts every
+    list item in the group -- a reference from any household blocks the group-level food.
+    """
+    database = unique_user.repos
+    food = database.ingredient_foods.create(
+        IngredientFoodSave(name=random_string(10), group_id=unique_user.group_id)
+    )
+    _, item = create_shopping_list_with_item(unique_user, food.id)
+
+    assert database.ingredient_foods._count_shopping_list_item_references(food.id) == 1
+
+    with pytest.raises(FoodInUseError):
+        database.ingredient_foods.delete(food.id)
+
+    assert database.group_shopping_list_item.get_one(item.id) is not None
+
+
+def test_concurrent_deletes_of_referenced_food_all_blocked(unique_user: TestUser):
+    """
+    Concurrent deletion attempts must converge on the same result: every attempt is
+    refused, the food survives and no reference is half-removed.
+    """
+    database = unique_user.repos
+    food = database.ingredient_foods.create(
+        IngredientFoodSave(name=random_string(10), group_id=unique_user.group_id)
+    )
+    _, item = create_shopping_list_with_item(unique_user, food.id)
+
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(4)
+
+    def attempt_delete() -> None:
+        session = None
+        try:
+            session = SessionLocal()
+            barrier.wait()
+            repos = get_repositories(
+                session,
+                group_id=UUID(unique_user.group_id),
+                household_id=UUID(unique_user.household_id),
+            )
+            repos.ingredient_foods.delete(food.id)
+        except BaseException as exc:  # noqa: BLE001 - collected per thread below
+            errors.append(exc)
+        finally:
+            if session is not None:
+                session.close()
+
+    threads = [threading.Thread(target=attempt_delete) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(errors) == 4
+    assert all(isinstance(error, FoodInUseError) for error in errors)
+
+    assert database.ingredient_foods.get_one(food.id) is not None
+    stored_item = database.group_shopping_list_item.get_one(item.id)
+    assert stored_item is not None
+    assert stored_item.food_id == food.id
