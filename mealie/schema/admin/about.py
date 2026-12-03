@@ -1,4 +1,4 @@
-from mealie.schema._mealie import MealieModel
+from mealie.schema._mealie import MealieModel, MealieOutModel
 
 
 class AppStatistics(MealieModel):
@@ -79,3 +79,33 @@ class CheckAppConfig(MealieModel):
     reverse_proxy_auth_disabled: bool
     base_url_set: bool
     is_up_to_date: bool
+
+
+class DatabasePoolStatus(MealieOutModel):
+    """Live connection-pool snapshot for the operational dashboard.
+
+    Values come straight from SQLAlchemy's pool and therefore reflect the current worker only;
+    each uvicorn worker owns an independent pool, which is also why no cross-worker aggregate is
+    attempted here.
+    """
+
+    database: str
+    # Configured steady-state capacity and the number of extra overflow connections currently
+    # permitted on top of it.
+    pool_size: int
+    max_overflow: int
+    # Live occupancy: connections sitting idle in the pool vs. currently borrowed by requests.
+    checked_in: int
+    checked_out: int
+    overflow: int
+    invalid: int
+    timeout: float
+
+
+class DatabaseHealth(MealieOutModel):
+    """Result of an end-to-end database reachability check."""
+
+    status: str
+    database: str
+    latency_ms: float
+    error_category: str | None = None

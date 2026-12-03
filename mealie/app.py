@@ -21,7 +21,9 @@ from mealie.core.config import get_app_settings
 from mealie.core.root_logger import get_logger
 from mealie.core.settings import branding
 from mealie.core.settings.static import APP_VERSION
+from mealie.db.exceptions import DatabaseUnavailableError
 from mealie.middleware.body_size_limit import BodySizeLimitMiddleware
+from mealie.middleware.db_session import DatabaseSessionMiddleware, database_unavailable_response
 from mealie.middleware.locale_context import LocaleContextMiddleware
 from mealie.routes import router, spa, utility_routes
 from mealie.routes.handlers import register_debug_handler
@@ -116,6 +118,12 @@ app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
 app.add_middleware(SessionMiddleware, secret_key=settings.SESSION_SECRET)
 app.add_middleware(LocaleContextMiddleware)
 app.add_middleware(BodySizeLimitMiddleware, max_body_size=settings.MAX_UPLOAD_SIZE_MB * 1024**2)
+app.add_middleware(DatabaseSessionMiddleware)
+
+# Structured 503 for pool/connection/statement timeouts, carrying a stable category for the
+# operational dashboards. The middleware handles the ASGI path; the handler covers any exception
+# raised while FastAPI is still building the response.
+app.add_exception_handler(DatabaseUnavailableError, database_unavailable_response)
 
 if not settings.PRODUCTION:
     allowed_origins = ["http://localhost:3000"]
