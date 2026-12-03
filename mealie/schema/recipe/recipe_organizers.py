@@ -125,6 +125,16 @@ class ToolSave(ToolCreate):
     group_id: UUID4
 
 
+class ToolOnHandUpdate(MealieModel):
+    """Toggles whether the caller's household has a tool on hand.
+
+    This is deliberately narrower than `ToolCreate`: the route that accepts it may only change
+    the caller's own household membership, never the tool's name or another household's state.
+    """
+
+    on_hand: bool
+
+
 class ToolOut(OrganizerOut):
     households_with_tool: list[str] = []
     """Slugs of the households that own this tool."""

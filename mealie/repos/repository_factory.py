@@ -183,6 +183,34 @@ class RepositoryTools(GroupRepositoryGeneric[ToolOut, Tool]):
         stmt = select(Tool).filter(~Tool.recipes.any()).filter_by(**self._filter_builder())
         return self.session.execute(stmt).scalars().all()
 
+    def set_on_hand(self, tool_id: UUID4, household_id: UUID4, on_hand: bool) -> ToolOut:
+        """Sets whether `household_id` has `tool_id` on hand, leaving every other household alone.
+
+        The whole operation is one transaction: if the household cannot be resolved, or the commit
+        fails, the tool's existing household memberships are left untouched.
+        """
+
+        tool = self._query_one(tool_id)
+        households = tool.households_with_tool
+
+        if on_hand:
+            if not any(household.id == household_id for household in households):
+                household = self.session.execute(
+                    select(Household).filter(Household.id == household_id, Household.group_id == self.group_id)
+                ).scalars().one()
+                households.append(household)
+        else:
+            tool.households_with_tool = [household for household in households if household.id != household_id]
+
+        try:
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+
+        self.session.refresh(tool)
+        return self.schema.model_validate(tool)
+
     def merge(self, from_tool: UUID4, to_tool: UUID4) -> ToolOut | None:
         already_in_to = select(recipes_to_tools.c.recipe_id).where(recipes_to_tools.c.tool_id == to_tool)
 

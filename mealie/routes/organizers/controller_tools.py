@@ -6,9 +6,16 @@ from pydantic import UUID4
 from mealie.routes._base.base_controllers import BaseUserController
 from mealie.routes._base.controller import controller
 from mealie.routes._base.mixins import HttpRepo
-from mealie.routes._base.permissions import Perm, require
+from mealie.routes._base.permissions import Perm, not_found, require
 from mealie.schema import mapper
-from mealie.schema.recipe.recipe_organizers import OrganizerMerge, ToolCreate, ToolOut, ToolPagination, ToolSave
+from mealie.schema.recipe.recipe_organizers import (
+    OrganizerMerge,
+    ToolCreate,
+    ToolOnHandUpdate,
+    ToolOut,
+    ToolPagination,
+    ToolSave,
+)
 from mealie.schema.recipe.recipe_tool import ToolWithRecipes
 from mealie.schema.response.pagination import PaginationQuery
 
@@ -62,6 +69,19 @@ class RecipeToolController(BaseUserController):
     @router.get("/{item_id}", response_model=ToolOut)
     def get_one(self, item_id: UUID4):
         return self.mixins.get_one(item_id)
+
+    @router.patch("/{item_id}/on-hand", response_model=ToolOut, dependencies=[require(Perm.ANY_VALID_USER)])
+    def set_on_hand(self, item_id: UUID4, data: ToolOnHandUpdate):
+        """Marks a tool as on hand (or not) for the caller's household.
+
+        Any member may change their own household's state; this must not become a way to rename or
+        otherwise edit the tool, which is why it is a separate route from the organizer-only update.
+        """
+
+        if not self.repo.get_one(item_id):
+            raise not_found("Not found.")
+
+        return self.repo.set_on_hand(item_id, self.household_id, data.on_hand)
 
     @router.put("/{item_id}", response_model=ToolOut, dependencies=[require(Perm.GROUP_ORGANIZE)])
     def update_one(self, item_id: UUID4, data: ToolCreate):
