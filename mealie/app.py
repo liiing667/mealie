@@ -62,6 +62,15 @@ async def lifespan_fn(_: FastAPI) -> AsyncGenerator[None]:
     See FastAPI documentation for more information:
       - https://fastapi.tiangolo.com/advanced/events/
     """
+    # A restore replaces the database and data directory. If the process stopped mid-restore,
+    # roll it back and expose it as interrupted/retryable instead of leaving a half-completed
+    # task that another admin could mistake for a success.
+    from mealie.services.backups_v2.restore_tasks import RestoreTaskStore
+
+    recovered_restore_tasks = RestoreTaskStore().recover_interrupted()
+    if recovered_restore_tasks:
+        logger.warning("rolled back %s interrupted backup restore task(s)", len(recovered_restore_tasks))
+
     logger.info("start: database initialization")
     import mealie.db.init_db as init_db
 

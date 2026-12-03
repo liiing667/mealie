@@ -795,7 +795,10 @@
       "postgresql-note": "If you are using PostgreSQL, please review the {backup-restore-process} prior to restoring.",
       "backup-restore-process-in-the-documentation": "backup/restore process in the documentation",
       "irreversible-acknowledgment": "I understand that this action is irreversible, destructive and may cause data loss",
-      "restore-backup": "Restore Backup"
+      "restore-backup": "Restore Backup",
+      "restore-retry": "Retry Restore",
+      "restore-retryable-files": "Files that can be retried:",
+      "restore-file-status": "File restore status"
     },
     "backup-and-exports": "Backups",
     "change-password": "Change Password",

@@ -60,6 +60,13 @@
             </template>
             {{ $t('settings.backup.restore-backup') }}
           </BaseButton>
+          <BaseButton
+            v-if="state.restoreTask?.retryableFiles?.length"
+            :disabled="state.runningRestore"
+            @click="retryRestore()"
+          >
+            {{ $t('settings.backup.restore-retry') }}
+          </BaseButton>
         </template>
         <p class="caption pb-0 mb-1 text-center">
           {{ selected }}
@@ -68,6 +75,30 @@
           v-if="state.runningRestore"
           indeterminate
         />
+        <v-alert
+          v-if="state.restoreTask && state.restoreTask.status !== 'success'"
+          class="mt-3"
+          type="error"
+          variant="tonal"
+        >
+          <div>{{ state.restoreTask?.message }}</div>
+          <div v-if="state.restoreTask?.retryableFiles?.length" class="mt-2">
+            {{ $t("settings.backup.restore-retryable-files") }}
+            <ul class="mt-1">
+              <li v-for="file in state.restoreTask?.retryableFiles || []" :key="file">
+                {{ file }}
+              </li>
+            </ul>
+          </div>
+          <details v-if="state.restoreTask?.files?.length" class="mt-2">
+            <summary>{{ $t("settings.backup.restore-file-status") }}</summary>
+            <ul class="mt-1">
+              <li v-for="file in state.restoreTask?.files || []" :key="file.path">
+                {{ file.path }} — {{ file.status }}
+              </li>
+            </ul>
+          </details>
+        </v-alert>
       </BaseDialog>
 
       <section>
@@ -156,6 +187,7 @@
 <script setup lang="ts">
 import { useAdminApi } from "~/composables/api";
 import type { AllBackups } from "~/lib/api/types/admin";
+import type { RestoreTaskResponse } from "~/lib/api/admin/admin-backups";
 import { alert } from "~/composables/use-toast";
 
 definePageMeta({
@@ -195,19 +227,51 @@ async function createBackup() {
 
 async function restoreBackup(fileName: string) {
   state.runningRestore = true;
-  const { error } = await adminApi.backups.restore(fileName);
+  state.restoreTask = null;
+  const { data, error } = await adminApi.backups.restore(fileName);
+  const task = data && "status" in data ? data : null;
+  state.restoreTask = task;
 
-  if (error) {
+  if (error || !task || task.error || task.status !== "success") {
     console.log(error);
-    state.importDialog = false;
+    alert.error(task?.message || i18n.t("settings.backup.restore-fail"));
     state.runningRestore = false;
-    alert.error(i18n.t("settings.backup.restore-fail"));
   }
   else {
+    state.importDialog = false;
     alert.success(i18n.t("settings.backup.restore-success"));
     setTimeout(() => {
       window.location.reload();
     }, 500);
+    state.runningRestore = false;
+  }
+}
+
+async function retryRestore() {
+  const task = state.restoreTask;
+  if (!task) {
+    return;
+  }
+
+  state.runningRestore = true;
+  const { data, error } = await adminApi.backups.retryRestore(task.id, {
+    overwriteExisting: true,
+    retryFiles: task.retryableFiles,
+  });
+  const nextTask = data && "status" in data ? data : null;
+  state.restoreTask = nextTask;
+
+  if (error || !nextTask || nextTask.error || nextTask.status !== "success") {
+    alert.error(nextTask?.message || i18n.t("settings.backup.restore-fail"));
+    state.runningRestore = false;
+  }
+  else {
+    state.importDialog = false;
+    alert.success(i18n.t("settings.backup.restore-success"));
+    setTimeout(() => {
+      window.location.reload();
+    }, 500);
+    state.runningRestore = false;
   }
 }
 
@@ -229,6 +293,7 @@ const state = reactive({
   importDialog: false,
   runningBackup: false,
   runningRestore: false,
+  restoreTask: null as RestoreTaskResponse | null,
   search: "",
   headers: [
     { title: i18n.t("general.name"), value: "name" },
@@ -243,6 +308,7 @@ function setSelected(data: { name: string; date: string }) {
     return;
   }
   selected.value = data.name;
+  state.restoreTask = null;
 }
 
 const backupsFileNameDownload = (fileName: string) => `api/admin/backups/${fileName}`;
